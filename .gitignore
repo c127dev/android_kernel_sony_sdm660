@@ -1,0 +1,9 @@
+# build.sh drops these next to itself when KERNEL_DIR is the script directory
+toolchain/
+out/
+.ccache/
+build.log
+kernel-old
+magiskboot
+magisk.apk
+*.img
