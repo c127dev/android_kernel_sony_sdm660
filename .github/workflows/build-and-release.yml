@@ -11,6 +11,18 @@ on:
         description: 'Branch name that ends the release tag'
         type: string
         default: nitro-lineage-23.2
+      rebase_onto_upstream:
+        description: 'Replay the source patches onto the latest upstream before building'
+        type: boolean
+        default: true
+      upstream_repo:
+        description: 'Upstream kernel repository'
+        type: string
+        default: https://github.com/LineageOS/android_kernel_sony_sdm660.git
+      upstream_ref:
+        description: 'Upstream branch to replay the patches onto'
+        type: string
+        default: lineage-23.2
   push:
     # Registers the workflow with the Actions index. The resolve job gates on
     # the event name, so a push never builds.
@@ -80,6 +92,50 @@ jobs:
       - name: Resolve source commit
         id: src
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Replay patches onto latest upstream
+        id: rebase
+        if: inputs.rebase_onto_upstream
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          # The rebase stays inside the runner: nothing is pushed, so the
+          # source branch never has to be rebased by hand. A patch that no
+          # longer applies aborts the run instead of building something the
+          # branch does not describe.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote get-url upstream >/dev/null 2>&1 || git remote add upstream "$UPSTREAM_REPO"
+          git fetch --no-tags --force upstream "$UPSTREAM_REF"
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          # Everything after the fork point is a local patch; the fork point
+          # itself is what upstream has moved on from.
+          BASE=$(git merge-base HEAD "$UPSTREAM_SHA")
+          PATCHES=$(git rev-list --count "$BASE"..HEAD)
+          echo "Upstream ${UPSTREAM_REF} at ${UPSTREAM_SHA}"
+          echo "Local patches to replay: ${PATCHES}"
+
+          if [ "$BASE" = "$UPSTREAM_SHA" ]; then
+            echo "Source is already on top of upstream, nothing to replay."
+            echo "rebased=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git rebase --onto "$UPSTREAM_SHA" "$BASE"; then
+            FAILED=$(git rev-parse --short REBASE_HEAD 2>/dev/null || echo unknown)
+            SUBJECT=$(git log -1 --format=%s REBASE_HEAD 2>/dev/null || echo '')
+            git rebase --abort || true
+            echo "::error::Patch ${FAILED} (${SUBJECT}) does not apply to ${UPSTREAM_REF} at ${UPSTREAM_SHA}. Rebase the source branch by hand and re-run."
+            exit 1
+          fi
+
+          echo "rebased=true" >> "$GITHUB_OUTPUT"
+          echo "Replayed ${PATCHES} patches, new head $(git rev-parse HEAD)"
 
       - name: Install Dependencies
         run: |
@@ -206,6 +262,8 @@ jobs:
             - LineageOS version: ${{ needs.resolve.outputs.lineage_version }}
             - Official build date: ${{ needs.resolve.outputs.lineage_date }}
             - Kernel commit: ${{ steps.src.outputs.sha }}
+            - Upstream base: ${{ steps.rebase.outputs.upstream_sha || 'not replayed' }}
+            - Patches replayed onto upstream: ${{ steps.rebase.outputs.rebased || 'false' }}
             - Trigger: ${{ github.event_name }}
           prerelease: false
         env:
