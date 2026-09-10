@@ -15,30 +15,52 @@ set -e
 # ENVIRONMENT VARIABLES
 # ============================================================
 OLD_KERNEL_FILE="kernel-old"
-CLANG_VERSION="r563880c"
-CLANG_URL=""
+CLANG_VERSION="${CLANG_VERSION:-r563880c}"
+CLANG_URL="${CLANG_URL:-}"
+CLANG_REPO="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+
+# Find a ref of the prebuilt clang repo that still ships clang-$1. A given
+# release only lives on the branches cut around it: main drops old versions,
+# and a version newer than the last main drop is not there yet either. The
+# +archive endpoint answers 200 only when the directory exists on that ref,
+# so probe refs newest-first and take the first hit.
+resolve_clang_url() {
+    local ver="$1" ref
+    # 40 refs is roughly the last three Android releases: past that the
+    # branches are older than any clang a current build could ask for.
+    for ref in $(curl -sSfL "${CLANG_REPO}/+refs/heads?format=JSON" \
+                 | sed '1d' | jq -r 'keys[]' \
+                 | grep -E '^(main|android[0-9]+([.-][a-z0-9]+)*-(release|security-release))$' \
+                 | sort -Vr | head -n 40); do
+        local url="${CLANG_REPO}/+archive/refs/heads/${ref}/clang-${ver}.tar.gz"
+        if [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$url")" = "200" ]; then
+            echo "$url"
+            return 0
+        fi
+    done
+    return 1
+}
 
 if [ -f "$OLD_KERNEL_FILE" ]; then
-    KERNEL_STR=$(strings $OLD_KERNEL_FILE | grep "Android (" | head -n 1)
-    CLANG_VERSION=$(echo "$KERNEL_STR" | grep -oP 'based on \K(r[a-z0-9]+)')
-    
-    MATCH=$(curl -s "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+log?format=JSON" | sed '1d' | jq -r --arg ver "$CLANG_VERSION" '.log[] | select(.message | contains($ver)) | "\(.commit)|\(.message)"' | head -n 1)
-    
-    LAST_COMMIT=$(echo "$MATCH" | cut -d'|' -f1)
-    COMMIT_MSG=$(echo "$MATCH" | cut -d'|' -f2-)
+    KERNEL_STR=$(strings "$OLD_KERNEL_FILE" | grep "Android (" | head -n 1)
+    DETECTED=$(echo "$KERNEL_STR" | grep -oP 'based on \K(r[a-z0-9]+)' || true)
 
-    if [ -z "$LAST_COMMIT" ]; then
-        echo "WARNING: Could not fetch last commit for clang version $CLANG_VERSION, using version without commit hash."
+    if [ -n "$DETECTED" ]; then
+        CLANG_VERSION="$DETECTED"
+    else
+        echo "WARNING: Could not read a clang version from ${OLD_KERNEL_FILE}, defaulting to ${CLANG_VERSION}"
+    fi
+
+    if [ -z "$CLANG_URL" ]; then
+        echo "Resolving a prebuilt ref for clang ${CLANG_VERSION}..."
+        CLANG_URL=$(resolve_clang_url "$CLANG_VERSION" || true)
+    fi
+
+    if [ -z "$CLANG_URL" ]; then
+        echo "ERROR: No ref of ${CLANG_REPO} ships clang-${CLANG_VERSION}."
+        echo "Set CLANG_URL (and optionally CLANG_VERSION) to override."
         exit 1
     fi
-
-    if [[ "$COMMIT_MSG" =~ "Remove" || "$COMMIT_MSG" =~ "Delete" ]]; then
-        TARGET_REF="$LAST_COMMIT^"
-    else
-        TARGET_REF="$LAST_COMMIT"
-    fi
-
-    CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$TARGET_REF/clang-$CLANG_VERSION.tar.gz"
 else
     echo "WARNING: Old kernel file not found, defaulting to $CLANG_VERSION"
 fi
@@ -142,12 +164,14 @@ fi
 
 if [ ! -d "${CLANG_DIR}" ]; then
     echo "Downloading Android clang ${CLANG_VERSION}..."
-    if [ -n "$CLANG_URL" ]; then
-        echo "Using detected clang URL: $CLANG_URL"
-    else
-        echo "No specific clang URL detected, using default for version ${CLANG_VERSION}"
-        CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${CLANG_VERSION}.tar.gz"
+    if [ -z "$CLANG_URL" ]; then
+        CLANG_URL=$(resolve_clang_url "$CLANG_VERSION" || true)
     fi
+    if [ -z "$CLANG_URL" ]; then
+        echo "ERROR: No ref of ${CLANG_REPO} ships clang-${CLANG_VERSION}."
+        exit 1
+    fi
+    echo "Using clang URL: $CLANG_URL"
     mkdir -p "${CLANG_DIR}"
     curl -L "${CLANG_URL}" | tar xz -C "${CLANG_DIR}"
     echo "Android clang downloaded and extracted to ${CLANG_DIR}"
