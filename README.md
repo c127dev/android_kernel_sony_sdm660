@@ -1,6 +1,7 @@
 # compiler
 
-Build pipeline for the Nitro boot image. Kernel source lives on `nitro-lineage-23.2`.
+Build pipeline for the Nitro boot image. Kernel source lives on `nitro-lineage`, which
+follows every LineageOS release instead of one version branch.
 
 Run it from the Actions tab with this branch selected, or:
 
@@ -14,7 +15,10 @@ curl -X POST \
 ```
 
 Inputs: `source_ref` is the kernel ref to check out and `source_branch` is the
-branch name that ends the release tag, both defaulting to `nitro-lineage-23.2`.
+branch name that ends the release tag, both defaulting to `nitro-lineage`.
+The LineageOS version of the official build is appended to the tag
+(`...nitro-lineage-24.0`). `upstream_ref` defaults to `lineage-<that version>`,
+falling back to the newest upstream `lineage-*` branch.
 The poller pins `source_ref` to a commit and passes the branch separately.
 
 `build.sh` compiles the kernel, `build_boot.sh` repacks a boot image locally.

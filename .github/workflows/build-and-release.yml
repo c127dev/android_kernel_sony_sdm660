@@ -6,11 +6,11 @@ on:
       source_ref:
         description: 'Kernel source ref to build'
         type: string
-        default: nitro-lineage-23.2
+        default: nitro-lineage
       source_branch:
-        description: 'Branch name that ends the release tag'
+        description: 'Branch name that ends the release tag (LineageOS version is appended)'
         type: string
-        default: nitro-lineage-23.2
+        default: nitro-lineage
       rebase_onto_upstream:
         description: 'Replay the source patches onto the latest upstream before building'
         type: boolean
@@ -20,9 +20,9 @@ on:
         type: string
         default: https://github.com/LineageOS/android_kernel_sony_sdm660.git
       upstream_ref:
-        description: 'Upstream branch to replay the patches onto'
+        description: 'Upstream branch to replay the patches onto (empty = lineage-<version of the latest official build>)'
         type: string
-        default: lineage-23.2
+        default: ''
   push:
     # Registers the workflow with the Actions index. The resolve job gates on
     # the event name, so a push never builds.
@@ -80,7 +80,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.source_ref || 'nitro-lineage-23.2' }}
+          ref: ${{ inputs.source_ref || 'nitro-lineage' }}
           fetch-depth: 0
 
       - name: Checkout build scripts
@@ -99,8 +99,21 @@ jobs:
         env:
           UPSTREAM_REPO: ${{ inputs.upstream_repo }}
           UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          LINEAGE_VERSION: ${{ needs.resolve.outputs.lineage_version }}
         run: |
           set -euo pipefail
+          # Follow the ROM: the kernel base must match the official build that
+          # supplies the ramdisk. Fall back to the newest lineage-* branch if
+          # upstream has no branch for that version yet.
+          if [ -z "$UPSTREAM_REF" ]; then
+            UPSTREAM_REF="lineage-${LINEAGE_VERSION}"
+            if ! git ls-remote --exit-code --heads "$UPSTREAM_REPO" "$UPSTREAM_REF" >/dev/null; then
+              UPSTREAM_REF=$(git ls-remote --heads "$UPSTREAM_REPO" 'lineage-*' \
+                             | sed 's|.*refs/heads/||' | sort -V | tail -n1)
+              echo "::warning::No upstream lineage-${LINEAGE_VERSION}, using ${UPSTREAM_REF}"
+            fi
+          fi
+          echo "upstream_ref=$UPSTREAM_REF" >> "$GITHUB_OUTPUT"
           # The rebase stays inside the runner: nothing is pushed, so the
           # source branch never has to be rebased by hand. A patch that no
           # longer applies aborts the run instead of building something the
@@ -198,6 +211,7 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           SOURCE_REF: ${{ inputs.source_ref }}
           SOURCE_SHA: ${{ steps.src.outputs.sha }}
+          LINEAGE_VERSION: ${{ needs.resolve.outputs.lineage_version }}
         run: |
           set -euo pipefail
           # v<UTC date>.<run number>.<branch>: the run number is the build id,
@@ -213,6 +227,12 @@ jobs:
                    | grep -v '^HEAD$' | head -n1 || true)
             NAME="${NAME:-$SOURCE_BRANCH}"
           fi
+          # The branch follows every LineageOS release, so the version comes
+          # from the official build, not the branch name.
+          case "$NAME" in
+            *"-${LINEAGE_VERSION}") ;;
+            *) NAME="${NAME}-${LINEAGE_VERSION}" ;;
+          esac
           # Only what a git tag and a docker tag both accept.
           SLUG=$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^[.-]*//;s/[.-]*$//')
           TAG="v$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
@@ -262,7 +282,7 @@ jobs:
             - LineageOS version: ${{ needs.resolve.outputs.lineage_version }}
             - Official build date: ${{ needs.resolve.outputs.lineage_date }}
             - Kernel commit: ${{ steps.src.outputs.sha }}
-            - Upstream base: ${{ steps.rebase.outputs.upstream_sha || 'not replayed' }}
+            - Upstream base: ${{ steps.rebase.outputs.upstream_ref }} ${{ steps.rebase.outputs.upstream_sha || 'not replayed' }}
             - Patches replayed onto upstream: ${{ steps.rebase.outputs.rebased || 'false' }}
             - Trigger: ${{ github.event_name }}
           prerelease: false
